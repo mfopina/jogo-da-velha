@@ -292,7 +292,7 @@ async function createRoom() {
 }
 
 /* ==========================================
-   ENTRAR NA SALA - VERSÃO ATUALIZADA
+   ENTRAR NA SALA - CORRIGIDO
    ========================================== */
 
 $("joinRoom")?.addEventListener("click", joinRoom);
@@ -324,13 +324,10 @@ async function joinRoom() {
   try {
     const roomRef = db.ref("rooms/" + code);
 
-    // Consulta a sala antes de iniciar a transação.
+    // 1. Consulta a sala
     const roomSnapshot = await roomRef.once("value");
-    const roomData = roomSnapshot.val();
 
-    console.log("Sala encontrada:", roomData);
-
-    if (!roomData) {
+    if (!roomSnapshot.exists()) {
       showError(
         "studentError",
         "Sala não encontrada. Confira o código informado."
@@ -338,6 +335,11 @@ async function joinRoom() {
       return;
     }
 
+    const roomData = roomSnapshot.val();
+
+    console.log("Sala encontrada:", roomData);
+
+    // 2. Verifica se a sala está aguardando
     if (roomData.status !== "waiting") {
       showError(
         "studentError",
@@ -346,93 +348,81 @@ async function joinRoom() {
       return;
     }
 
-    let joinMessage = "";
-    let firstTransactionAttempt = true;
+    // 3. Verifica nomes duplicados
+    const players = roomData.players || {};
 
-    const result = await roomRef.transaction(room => {
+    const duplicateName = Object.entries(players).some(
+      ([uid, player]) =>
+        uid !== currentUser.uid &&
+        String(player.name || "").trim().toLowerCase() ===
+        name.toLowerCase()
+    );
 
-      joinMessage = "";
-
-      // Utiliza os dados consultados caso a primeira tentativa
-      // da transação receba null.
-      if (room === null && firstTransactionAttempt) {
-        room = roomData;
-      }
-
-      firstTransactionAttempt = false;
-
-      if (!room) {
-        joinMessage = "Sala não encontrada.";
-        return;
-      }
-
-      if (room.status !== "waiting") {
-        joinMessage = "Essa sala já começou ou foi encerrada.";
-        return;
-      }
-
-      room.players = room.players || {};
-
-      // Se o aluno já estiver cadastrado, atualiza o nome.
-      if (room.players[currentUser.uid]) {
-        room.players[currentUser.uid].name = name;
-        return room;
-      }
-
-      // Verifica se outro aluno está usando o mesmo nome.
-      const duplicateName = Object.values(room.players).some(
-        player =>
-          String(player.name || "").trim().toLowerCase() ===
-          name.toLowerCase()
-      );
-
-      if (duplicateName) {
-        joinMessage = "Esse nome já está sendo utilizado.";
-        return;
-      }
-
-      // Cadastra o aluno.
-      room.players[currentUser.uid] = {
-        name: name,
-        score: 0,
-        wins: 0,
-        draws: 0,
-        losses: 0,
-        joinedAt: Date.now()
-      };
-
-      return room;
-    });
-
-    console.log("Resultado da entrada:", result);
-    console.log("Transação concluída:", result.committed);
-
-    if (!result.committed) {
+    if (duplicateName) {
       showError(
         "studentError",
-        joinMessage || "Não foi possível entrar na sala."
+        "Esse nome já está sendo utilizado."
       );
       return;
     }
 
-    // Confirma que o aluno foi gravado.
-    const savedRoom = result.snapshot.val();
+    // 4. Recupera dados anteriores, se o aluno já estiver cadastrado
+    const oldPlayer = players[currentUser.uid] || {};
 
-    if (!savedRoom?.players?.[currentUser.uid]) {
-      throw new Error("O aluno não foi encontrado após a gravação.");
+    const playerData = {
+      name: name,
+      score: oldPlayer.score || 0,
+      wins: oldPlayer.wins || 0,
+      draws: oldPlayer.draws || 0,
+      losses: oldPlayer.losses || 0,
+      joinedAt: oldPlayer.joinedAt || Date.now()
+    };
+
+    // 5. Grava somente os dados deste aluno
+    await roomRef
+      .child("players/" + currentUser.uid)
+      .set(playerData);
+
+    console.log("Aluno cadastrado com sucesso:", playerData);
+
+    // 6. Confirma a gravação
+    const verification = await roomRef
+      .child("players/" + currentUser.uid)
+      .once("value");
+
+    if (!verification.exists()) {
+      throw new Error("O cadastro não foi encontrado após a gravação.");
+    }
+
+    // 7. Confere se a sala ainda está aguardando
+    const updatedRoomSnapshot = await roomRef.once("value");
+    const updatedRoom = updatedRoomSnapshot.val();
+
+    if (!updatedRoom || updatedRoom.status !== "waiting") {
+      await roomRef
+        .child("players/" + currentUser.uid)
+        .remove();
+
+      showError(
+        "studentError",
+        "A sala começou ou foi encerrada durante sua entrada."
+      );
+      return;
     }
 
     currentRoomCode = code;
     currentRoomRef = roomRef;
-    currentRoom = savedRoom;
+    currentRoom = updatedRoom;
 
     console.log(
-      "Aluno cadastrado:",
-      savedRoom.players[currentUser.uid]
+      "Cadastro confirmado:",
+      verification.val()
     );
 
+    // 8. Inicia o acompanhamento da sala
     listenRoom();
 
+    // 9. Abre a tela do aluno
     showScreen("studentRoom");
 
     toast("Você entrou na sala!");
@@ -1293,3 +1283,4 @@ async function playMove(matchId, cellIndex) {
    ========================================== */
 
 initialize();
+
