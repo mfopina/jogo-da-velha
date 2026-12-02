@@ -1,1 +1,389 @@
 
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Jogo da Velha - Turma</title>
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+<header>
+    <div class="brand">
+        <b>✕</b>
+        <span>
+            <strong>Jogo da Velha</strong>
+            <small>Desafio da turma</small>
+        </span>
+    </div>
+
+    <span id="connection">Conectando...</span>
+</header>
+
+<main class="wrap">
+
+    <!-- TELA PRINCIPAL -->
+    <section id="home" class="panel welcome">
+
+        <small class="eyebrow">COMPETIÇÃO EM SALA DE AULA</small>
+
+        <h1>Vamos jogar?</h1>
+
+        <p>Entre como professor para criar uma sala ou como aluno para participar.</p>
+
+        <div class="roles">
+
+            <button class="role" id="goTeacher">
+                <span>👩‍🏫</span>
+                <b>Sou professor</b>
+                <small>Criar e controlar uma sala</small>
+                <em>Entrar →</em>
+            </button>
+
+            <button class="role" id="goStudent">
+                <span>🎮</span>
+                <b>Sou aluno</b>
+                <small>Entrar com código da sala</small>
+                <em>Entrar →</em>
+            </button>
+
+        </div>
+    </section>
+
+
+    <!-- CONFIGURAÇÃO DO PROFESSOR -->
+    <section id="teacherSetup" class="panel form hidden">
+
+        <button class="back" data-back>← Voltar</button>
+
+        <small class="eyebrow">PAINEL DO PROFESSOR</small>
+
+        <h1>Criar uma sala</h1>
+
+        <p>Defina o tempo inicial de cada rodada.</p>
+
+        <label>Tempo por rodada (minutos)</label>
+
+        <input
+            id="duration"
+            type="number"
+            min="1"
+            max="60"
+            value="5"
+        >
+
+        <button class="primary wide" id="createRoom">
+            Criar sala
+        </button>
+
+        <p class="error" id="teacherError"></p>
+
+    </section>
+
+
+    <!-- ENTRADA DO ALUNO -->
+    <section id="studentSetup" class="panel form hidden">
+
+        <button class="back" data-back>← Voltar</button>
+
+        <small class="eyebrow">ENTRADA DO ALUNO</small>
+
+        <h1>Entrar na sala</h1>
+
+        <label>Código da sala</label>
+
+        <input
+            id="roomCode"
+            maxlength="5"
+            placeholder="Ex.: A7K2P"
+        >
+
+        <label>Seu nome</label>
+
+        <input
+            id="studentName"
+            maxlength="24"
+            placeholder="Digite seu nome"
+        >
+
+        <button class="primary wide" id="joinRoom">
+            Entrar na partida
+        </button>
+
+        <p class="error" id="studentError"></p>
+
+    </section>
+
+
+    <!-- SALA DO PROFESSOR -->
+    <section id="teacherRoom" class="hidden">
+
+        <div class="roomhead">
+
+            <div>
+                <small class="eyebrow">PAINEL DO PROFESSOR</small>
+
+                <h1>
+                    Sala <span id="teacherCode" class="code">-----</span>
+                </h1>
+
+                <p>Compartilhe o código com os alunos.</p>
+            </div>
+
+            <button class="secondary" id="copyCode">
+                Copiar código
+            </button>
+
+        </div>
+
+
+        <div class="stats">
+
+            <div>
+                <small>PARTICIPANTES</small>
+                <b id="playerCount">0</b>
+            </div>
+
+            <div>
+                <small>RODADA</small>
+                <b id="roundCount">—</b>
+            </div>
+
+            <div>
+                <small>TEMPO</small>
+                <b id="teacherTimer">05:00</b>
+            </div>
+
+        </div>
+
+
+        <section class="panel">
+
+            <div class="sectionhead">
+
+                <div>
+                    <h2>Alunos na sala</h2>
+                    <p id="waitingText">Aguardando participantes...</p>
+                </div>
+
+                <span class="pill" id="roomStatus">Aguardando</span>
+
+            </div>
+
+            <div id="waitingPlayers" class="chips"></div>
+
+            <div id="waitingActions" class="actions">
+
+                <button class="primary" id="startGame">
+                    Sortear confrontos e iniciar
+                </button>
+
+            </div>
+
+            <div id="playingActions" class="actions hidden">
+
+                <div class="addtime">
+
+                    <input
+                        id="extraMinutes"
+                        type="number"
+                        min="1"
+                        max="60"
+                        value="2"
+                    >
+
+                    <button class="secondary" id="addTime">
+                        + Adicionar minutos
+                    </button>
+
+                </div>
+
+                <button class="danger" id="endGame">
+                    Encerrar atividade
+                </button>
+
+            </div>
+
+            <p class="error" id="roomError"></p>
+
+        </section>
+
+
+        <!-- CLASSIFICAÇÃO -->
+        <section class="panel">
+
+            <div class="sectionhead">
+
+                <div>
+                    <h2>Classificação</h2>
+                    <p>Vitória: 3 pontos · Empate: 1 ponto · Derrota: 0</p>
+                </div>
+
+            </div>
+
+            <div id="leaderboard"></div>
+
+        </section>
+
+
+        <!-- CONFRONTOS -->
+        <section class="panel">
+
+            <div class="sectionhead">
+
+                <div>
+                    <h2>Confrontos</h2>
+                    <p>Os adversários são sorteados a cada rodada.</p>
+                </div>
+
+            </div>
+
+            <div id="teacherMatches" class="matches"></div>
+
+        </section>
+
+    </section>
+
+
+    <!-- SALA DO ALUNO -->
+    <section id="studentRoom" class="hidden">
+
+        <div class="roomhead">
+
+            <div>
+                <small class="eyebrow">VOCÊ ESTÁ NA SALA</small>
+
+                <h1>
+                    Olá, <span id="myName"></span>!
+                </h1>
+
+                <p>
+                    Código: <b id="studentRoomCode"></b>
+                </p>
+            </div>
+
+            <div class="timer">
+
+                <small>TEMPO DA RODADA</small>
+
+                <b id="studentTimer">--:--</b>
+
+            </div>
+
+        </div>
+
+
+        <section class="panel gamepanel">
+
+            <div class="sectionhead">
+
+                <div>
+                    <h2 id="gameTitle">Aguardando o professor</h2>
+
+                    <p id="gameSubtitle">
+                        Sua partida aparecerá aqui quando a rodada começar.
+                    </p>
+                </div>
+
+                <span class="pill" id="turnPill">Aguardando</span>
+
+            </div>
+
+
+            <div id="myGame" class="hidden">
+
+                <div class="versus">
+
+                    <div>
+                        <i class="x">X</i>
+                        <b id="opponentX">Jogador X</b>
+                    </div>
+
+                    <span>VS</span>
+
+                    <div>
+                        <i class="o">O</i>
+                        <b id="opponentO">Jogador O</b>
+                    </div>
+
+                </div>
+
+
+                <div class="board">
+
+                    <button data-cell="0"></button>
+                    <button data-cell="1"></button>
+                    <button data-cell="2"></button>
+
+                    <button data-cell="3"></button>
+                    <button data-cell="4"></button>
+                    <button data-cell="5"></button>
+
+                    <button data-cell="6"></button>
+                    <button data-cell="7"></button>
+                    <button data-cell="8"></button>
+
+                </div>
+
+                <p class="feedback" id="gameFeedback"></p>
+
+            </div>
+
+
+            <div id="byeMessage" class="notice hidden">
+                Você ficou sem adversário nesta rodada e recebeu 1 ponto. Aguarde a próxima!
+            </div>
+
+            <div id="endedMessage" class="notice hidden">
+                A atividade foi encerrada pelo professor.
+            </div>
+
+        </section>
+
+
+        <!-- PONTUAÇÃO DO ALUNO -->
+        <section class="panel compact">
+
+            <div class="sectionhead">
+
+                <div>
+                    <h2>Sua pontuação e classificação</h2>
+                    <p id="myScore">0 pontos</p>
+                </div>
+
+            </div>
+
+            <div id="studentRanking"></div>
+
+        </section>
+
+    </section>
+
+</main>
+
+
+<footer>
+    Jogo da Velha da Turma · Atividade temporária
+</footer>
+
+
+<div id="toast" class="toast"></div>
+
+
+<!-- BIBLIOTECAS FIREBASE -->
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
+
+
+<!-- ARQUIVOS DO JOGO -->
+<script src="firebase-config.js"></script>
+<script src="app.js"></script>
+
+</body>
+</html>
