@@ -1,5 +1,6 @@
+
 const firebaseConfig = {
-  apiKey: "AIzaSyBNcgVHuZ7cT7fLKRJf-jdFFW1iW_u0Ik8",
+  apiKey: "COLOQUE_SUA_CHAVE_API_AQUI",
   authDomain: "jogo-da-velha-turma.firebaseapp.com",
   databaseURL: "https://jogo-da-velha-turma-default-rtdb.firebaseio.com",
   projectId: "jogo-da-velha-turma",
@@ -8,10 +9,12 @@ const firebaseConfig = {
   appId: "1:951732079655:web:a60a120fc8ebcc28b31202"
 };
 
+// Verifica se a configuração está preenchida
 const firebaseReady =
-  firebaseConfig.apiKey !== "AIzaSyBNcgVHuZ7cT7fLKRJf-jdFFW1iW_u0Ik8" &&
+  firebaseConfig.apiKey !== "COLOQUE_SUA_CHAVE_API_AQUI" &&
   firebaseConfig.databaseURL.startsWith("https://");
 
-if (firebaseReady) {
+// Inicializa o Firebase
+if (firebaseReady && !firebase.apps.length) {
   firebase.initializeApp(firebaseConfig);
 }
