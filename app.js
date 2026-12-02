@@ -24,8 +24,6 @@ let changingRound = false;
 const WIN_POINTS = 3;
 const DRAW_POINTS = 1;
 
-// Identificador desta aba para evitar dois cronômetros
-// descontando o tempo simultaneamente.
 let TIMER_TAB_ID;
 
 try {
@@ -62,7 +60,6 @@ function showError(id, message) {
 
 function toast(message) {
   const element = $("toast");
-
   if (!element) return;
 
   element.textContent = message;
@@ -70,18 +67,14 @@ function toast(message) {
 
   setTimeout(() => {
     element.classList.remove("show");
-  }, 2500);
+  }, 3000);
 }
 
 function setConnection(connected) {
   const element = $("connection");
-
   if (!element) return;
 
-  element.textContent = connected
-    ? "Conectado"
-    : "Desconectado";
-
+  element.textContent = connected ? "Conectado" : "Desconectado";
   element.classList.toggle("good", connected);
 }
 
@@ -108,7 +101,6 @@ function escapeHTML(value) {
 
 function formatTime(seconds) {
   const safeSeconds = Math.max(0, Number(seconds) || 0);
-
   const minutes = Math.floor(safeSeconds / 60);
   const remaining = safeSeconds % 60;
 
@@ -140,16 +132,14 @@ function clearNextRoundTimeout() {
 async function initialize() {
   try {
     if (typeof firebase === "undefined") {
-      throw new Error("Bibliotecas do Firebase não foram carregadas.");
+      throw new Error("Bibliotecas Firebase não foram carregadas.");
     }
 
     if (
       typeof firebaseReady === "undefined" ||
       !firebaseReady
     ) {
-      throw new Error(
-        "Verifique as configurações do firebase-config.js."
-      );
+      throw new Error("Verifique o arquivo firebase-config.js.");
     }
 
     auth = firebase.auth();
@@ -159,18 +149,24 @@ async function initialize() {
 
     currentUser = auth.currentUser;
 
-    setConnection(true);
+    if (!currentUser) {
+      throw new Error("Não foi possível autenticar o usuário.");
+    }
+
+    console.log("Firebase autenticado:", currentUser.uid);
 
     db.ref(".info/connected").on("value", snapshot => {
-      setConnection(snapshot.val() === true);
+      const connected = snapshot.val() === true;
+      setConnection(connected);
+      console.log("Conexão com Realtime Database:", connected);
     });
 
   } catch (error) {
-    console.error("Erro na inicialização:", error);
+    console.error("Erro na inicialização do Firebase:", error);
 
     setConnection(false);
 
-    toast("Erro ao conectar ao Firebase. Confira a configuração.");
+    toast("Erro ao conectar ao Firebase: " + error.message);
   }
 }
 
@@ -206,11 +202,7 @@ async function createRoom() {
 
   const duration = Number($("duration").value);
 
-  if (
-    !Number.isInteger(duration) ||
-    duration < 1 ||
-    duration > 60
-  ) {
+  if (!Number.isInteger(duration) || duration < 1 || duration > 60) {
     showError(
       "teacherError",
       "Informe um tempo entre 1 e 60 minutos."
@@ -228,21 +220,20 @@ async function createRoom() {
     let code = "";
     let roomRef = null;
 
-    const roomData = {
-      owner: currentUser.uid,
-      status: "waiting",
-      duration: duration,
-      remainingSeconds: duration * 60,
-      round: 0,
-      createdAt: Date.now(),
-      players: {},
-      matches: {}
-    };
-
-    // Tenta gerar um código que ainda não esteja sendo utilizado.
     for (let attempt = 0; attempt < 10; attempt++) {
       code = randomCode();
       roomRef = db.ref("rooms/" + code);
+
+      const roomData = {
+        owner: currentUser.uid,
+        status: "waiting",
+        duration: duration,
+        remainingSeconds: duration * 60,
+        round: 0,
+        createdAt: Date.now(),
+        players: {},
+        matches: {}
+      };
 
       const result = await roomRef.transaction(room => {
         if (room !== null) {
@@ -262,8 +253,23 @@ async function createRoom() {
       throw new Error("Não foi possível gerar um código disponível.");
     }
 
+    // Confirma se os dados realmente foram gravados.
+    const verification = await roomRef.once("value");
+    const savedRoom = verification.val();
+
+    console.log("Sala gravada no Firebase:", savedRoom);
+
+    if (
+      !savedRoom ||
+      !savedRoom.owner ||
+      !savedRoom.status
+    ) {
+      throw new Error("Os dados da sala não foram encontrados após a gravação.");
+    }
+
     currentRoomCode = code;
     currentRoomRef = roomRef;
+    currentRoom = savedRoom;
 
     lastProcessedRound = null;
 
@@ -271,14 +277,14 @@ async function createRoom() {
 
     showScreen("teacherRoom");
 
-    toast("Sala criada com sucesso!");
+    toast("Sala criada com sucesso! Código: " + code);
 
   } catch (error) {
     console.error("Erro ao criar sala:", error);
 
     showError(
       "teacherError",
-      "Não foi possível criar a sala. Tente novamente."
+      "Erro ao criar sala: " + error.message
     );
 
   } finally {
@@ -302,18 +308,12 @@ async function joinRoom() {
   const name = $("studentName").value.trim();
 
   if (code.length !== 5) {
-    showError(
-      "studentError",
-      "Digite o código de 5 caracteres."
-    );
+    showError("studentError", "Digite o código de 5 caracteres.");
     return;
   }
 
   if (name.length < 2 || name.length > 20) {
-    showError(
-      "studentError",
-      "Digite um nome de 2 a 20 caracteres."
-    );
+    showError("studentError", "Digite um nome de 2 a 20 caracteres.");
     return;
   }
 
@@ -325,9 +325,21 @@ async function joinRoom() {
   try {
     const roomRef = db.ref("rooms/" + code);
 
+    // Primeiro verifica se a sala existe.
+    const roomSnapshot = await roomRef.once("value");
+
+    console.log("Sala consultada pelo aluno:", roomSnapshot.val());
+
+    if (!roomSnapshot.exists()) {
+      showError(
+        "studentError",
+        "Sala não encontrada. Confira o código informado."
+      );
+      return;
+    }
+
     let joinMessage = "";
 
-    // A transação evita inscrições simultâneas com o mesmo nome.
     const result = await roomRef.transaction(room => {
       joinMessage = "";
 
@@ -392,7 +404,7 @@ async function joinRoom() {
 
     showError(
       "studentError",
-      "Erro ao entrar na sala. Tente novamente."
+      "Erro ao entrar na sala: " + error.message
     );
 
   } finally {
@@ -417,7 +429,6 @@ function listenRoom() {
       toast("A sala não está mais disponível.");
 
       showScreen("home");
-
       return;
     }
 
@@ -430,7 +441,10 @@ function listenRoom() {
     }
   };
 
-  currentRoomRef.on("value", roomListener);
+  currentRoomRef.on("value", roomListener, error => {
+    console.error("Erro ao acompanhar sala:", error);
+    toast("Erro ao atualizar a sala: " + error.message);
+  });
 }
 
 /* ==========================================
@@ -493,22 +507,18 @@ function renderTeacher() {
 }
 
 /* ==========================================
-   CLASSIFICAÇÃO DO PROFESSOR
+   CLASSIFICAÇÃO
    ========================================== */
 
 function sortPlayers(players) {
   return Object.values(players).sort((a, b) => {
     const scoreDifference = (b.score || 0) - (a.score || 0);
 
-    if (scoreDifference !== 0) {
-      return scoreDifference;
-    }
+    if (scoreDifference !== 0) return scoreDifference;
 
     const winDifference = (b.wins || 0) - (a.wins || 0);
 
-    if (winDifference !== 0) {
-      return winDifference;
-    }
+    if (winDifference !== 0) return winDifference;
 
     return String(a.name || "").localeCompare(
       String(b.name || "")
@@ -522,17 +532,14 @@ function renderLeaderboard(players) {
   $("leaderboard").innerHTML = ranking.map((player, index) => `
     <div class="leader">
       <span>${index + 1}º</span>
-
       <div>
         <b>${escapeHTML(player.name)}</b>
-
         <small>
           ${player.wins || 0} vitórias ·
           ${player.draws || 0} empates ·
           ${player.losses || 0} derrotas
         </small>
       </div>
-
       <strong>${player.score || 0} pts</strong>
     </div>
   `).join("") || "<p>A classificação aparecerá aqui.</p>";
@@ -573,7 +580,6 @@ function renderTeacherMatches(matches) {
           <b>${escapeHTML(x)} × ${escapeHTML(o)}</b>
           <small>${escapeHTML(status)}</small>
         </div>
-
         <span class="pill">
           ${match.status === "active" ? "●" : "✓"}
         </span>
@@ -583,7 +589,7 @@ function renderTeacherMatches(matches) {
 }
 
 /* ==========================================
-   COPIAR CÓDIGO DA SALA
+   COPIAR CÓDIGO
    ========================================== */
 
 $("copyCode")?.addEventListener("click", async () => {
@@ -591,9 +597,7 @@ $("copyCode")?.addEventListener("click", async () => {
 
   try {
     await navigator.clipboard.writeText(currentRoomCode);
-
     toast("Código copiado!");
-
   } catch {
     toast("Código da sala: " + currentRoomCode);
   }
@@ -608,7 +612,6 @@ function shuffle(array) {
 
   for (let i = result.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-
     [result[i], result[j]] = [result[j], result[i]];
   }
 
@@ -636,8 +639,6 @@ function createMatches(players) {
       winner: null
     };
 
-    // Quando houver número ímpar de alunos,
-    // o último recebe 1 ponto pela folga.
     if (!o && players[x]) {
       players[x].score = (players[x].score || 0) + DRAW_POINTS;
       players[x].draws = (players[x].draws || 0) + 1;
@@ -656,9 +657,7 @@ function createMatches(players) {
 $("startGame")?.addEventListener("click", startGame);
 
 async function startGame() {
-  if (!currentRoomRef || !currentRoom || !currentUser) {
-    return;
-  }
+  if (!currentRoomRef || !currentRoom || !currentUser) return;
 
   const button = $("startGame");
   button.disabled = true;
@@ -670,14 +669,12 @@ async function startGame() {
 
       room.players = room.players || {};
 
-      const players = room.players;
-
-      if (Object.keys(players).length < 2) return;
+      if (Object.keys(room.players).length < 2) return;
 
       room.round = 1;
       room.status = "playing";
       room.remainingSeconds = room.duration * 60;
-      room.matches = createMatches(players);
+      room.matches = createMatches(room.players);
       room.timerLease = null;
 
       return room;
@@ -689,21 +686,18 @@ async function startGame() {
     }
 
     lastProcessedRound = null;
-
     toast("Primeira rodada iniciada!");
 
   } catch (error) {
     console.error("Erro ao iniciar jogo:", error);
-
     toast("Não foi possível iniciar a atividade.");
-
   } finally {
     button.disabled = false;
   }
 }
 
 /* ==========================================
-   CRONÔMETRO DO PROFESSOR
+   CRONÔMETRO
    ========================================== */
 
 function startTeacherTimer() {
@@ -720,8 +714,6 @@ function startTeacherTimer() {
         const now = Date.now();
         const lease = room.timerLease;
 
-        // Se outra aba estiver controlando o cronômetro,
-        // esta aba não desconta o tempo.
         if (
           lease &&
           lease.tabId !== TIMER_TAB_ID &&
@@ -730,7 +722,6 @@ function startTeacherTimer() {
           return;
         }
 
-        // Reserva o controle do cronômetro por alguns segundos.
         room.timerLease = {
           tabId: TIMER_TAB_ID,
           expiresAt: now + 4000
@@ -748,11 +739,9 @@ function startTeacherTimer() {
 
         return room;
       });
-
     } catch (error) {
       console.error("Erro no cronômetro:", error);
     }
-
   }, 1000);
 }
 
@@ -791,11 +780,7 @@ $("addTime")?.addEventListener("click", async () => {
 
   const minutes = Number($("extraMinutes").value);
 
-  if (
-    !Number.isInteger(minutes) ||
-    minutes < 1 ||
-    minutes > 60
-  ) {
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) {
     toast("Digite um valor entre 1 e 60 minutos.");
     return;
   }
@@ -817,12 +802,10 @@ $("addTime")?.addEventListener("click", async () => {
     }
 
     $("extraMinutes").value = 2;
-
     toast("Tempo adicionado!");
 
   } catch (error) {
     console.error("Erro ao adicionar tempo:", error);
-
     toast("Erro ao adicionar tempo.");
   }
 });
@@ -832,9 +815,7 @@ $("addTime")?.addEventListener("click", async () => {
    ========================================== */
 
 function checkRoundFinished() {
-  if (!currentRoom || currentRoom.status !== "playing") {
-    return;
-  }
+  if (!currentRoom || currentRoom.status !== "playing") return;
 
   const matches = Object.values(currentRoom.matches || {});
 
@@ -848,9 +829,7 @@ function checkRoundFinished() {
 
   const round = currentRoom.round;
 
-  if (lastProcessedRound === round) return;
-
-  if (nextRoundTimeout) return;
+  if (lastProcessedRound === round || nextRoundTimeout) return;
 
   nextRoundTimeout = setTimeout(() => {
     nextRoundTimeout = null;
@@ -859,13 +838,11 @@ function checkRoundFinished() {
 }
 
 /* ==========================================
-   PROFESSOR: CRIAR PRÓXIMA RODADA
+   PROFESSOR: PRÓXIMA RODADA
    ========================================== */
 
 async function nextRound(expectedRound) {
-  if (changingRound || !currentRoomRef || !currentUser) {
-    return;
-  }
+  if (changingRound || !currentRoomRef || !currentUser) return;
 
   changingRound = true;
 
@@ -873,8 +850,6 @@ async function nextRound(expectedRound) {
     const result = await currentRoomRef.transaction(room => {
       if (!room || room.owner !== currentUser.uid) return;
       if (room.status !== "playing") return;
-
-      // Impede criar uma rodada duplicada.
       if (room.round !== expectedRound) return;
 
       const matches = Object.values(room.matches || {});
@@ -897,11 +872,8 @@ async function nextRound(expectedRound) {
 
     if (result.committed) {
       lastProcessedRound = null;
-
       toast("Nova rodada sorteada!");
-
     } else {
-      // Se houve falha, permite tentar novamente.
       lastProcessedRound = null;
 
       setTimeout(() => {
@@ -958,7 +930,6 @@ $("endGame")?.addEventListener("click", async () => {
 
   } catch (error) {
     console.error("Erro ao encerrar atividade:", error);
-
     toast("Erro ao encerrar a atividade.");
   }
 });
@@ -983,8 +954,7 @@ function renderStudent() {
     room.remainingSeconds || 0
   );
 
-  $("myScore").textContent =
-    (player.score || 0) + " pontos";
+  $("myScore").textContent = (player.score || 0) + " pontos";
 
   renderStudentRanking(room.players || {});
 
@@ -1001,7 +971,6 @@ function renderStudent() {
       "Aguarde o professor iniciar a atividade.";
 
     $("endedMessage").classList.add("hidden");
-
     $("turnPill").textContent = "Aguardando";
 
     return;
@@ -1092,7 +1061,9 @@ function renderStudent() {
         ? "Sua vez"
         : "Vez do adversário";
 
-  const board = match.board || ["", "", "", "", "", "", "", "", ""];
+  const board = match.board || [
+    "", "", "", "", "", "", "", "", ""
+  ];
 
   document.querySelectorAll("[data-cell]").forEach(button => {
     const index = Number(button.dataset.cell);
@@ -1101,7 +1072,6 @@ function renderStudent() {
     button.textContent = value;
 
     button.classList.toggle("is-o", value === "O");
-
     button.classList.toggle("is-x", value === "X");
 
     button.disabled =
@@ -1143,11 +1113,9 @@ function renderStudentRanking(players) {
   $("studentRanking").innerHTML = ranking.map((player, index) => `
     <div class="leader">
       <span>${index + 1}º</span>
-
       <div>
         <b>${escapeHTML(player.name)}</b>
       </div>
-
       <strong>${player.score || 0} pts</strong>
     </div>
   `).join("") || "<p>A classificação aparecerá aqui.</p>";
@@ -1161,12 +1129,12 @@ function checkWinner(board) {
   const lines = [
     [0, 1, 2],
     [3, 4, 5],
+    [6, 7, 8],
     [0, 3, 6],
     [1, 4, 7],
     [2, 5, 8],
     [0, 4, 8],
-    [2, 4, 6],
-    [3, 4, 5]
+    [2, 4, 6]
   ];
 
   for (const [a, b, c] of lines) {
@@ -1225,19 +1193,15 @@ async function playMove(matchId, cellIndex) {
       const winner = checkWinner(match.board);
 
       if (winner) {
-        match.status = "win";
-
-        const winnerId =
-          winner === "X" ? match.x : match.o;
-
-        const loserId =
-          winner === "X" ? match.o : match.x;
+        const winnerId = winner === "X" ? match.x : match.o;
+        const loserId = winner === "X" ? match.o : match.x;
 
         const winnerPlayer = room.players?.[winnerId];
         const loserPlayer = room.players?.[loserId];
 
         if (!winnerPlayer || !loserPlayer) return;
 
+        match.status = "win";
         match.winner = winnerId;
 
         winnerPlayer.score =
@@ -1250,12 +1214,12 @@ async function playMove(matchId, cellIndex) {
           (loserPlayer.losses || 0) + 1;
 
       } else if (match.board.every(cell => cell !== "")) {
-        match.status = "draw";
-
         const playerX = room.players?.[match.x];
         const playerO = room.players?.[match.o];
 
         if (!playerX || !playerO) return;
+
+        match.status = "draw";
 
         playerX.score =
           (playerX.score || 0) + DRAW_POINTS;
@@ -1282,8 +1246,7 @@ async function playMove(matchId, cellIndex) {
 
   } catch (error) {
     console.error("Erro ao realizar jogada:", error);
-
-    toast("Erro ao realizar jogada. Tente novamente.");
+    toast("Erro ao realizar jogada: " + error.message);
   }
 }
 
@@ -1292,4 +1255,3 @@ async function playMove(matchId, cellIndex) {
    ========================================== */
 
 initialize();
-
