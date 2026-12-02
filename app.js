@@ -9,20 +9,41 @@ const $ = (id) => document.getElementById(id);
 let db = null;
 let auth = null;
 let currentUser = null;
+
 let currentRoomCode = null;
 let currentRoomRef = null;
 let currentRoom = null;
 let roomListener = null;
+
 let timerInterval = null;
 let nextRoundTimeout = null;
+
 let lastProcessedRound = null;
 let changingRound = false;
 
 const WIN_POINTS = 3;
 const DRAW_POINTS = 1;
 
+// Identificador desta aba para evitar dois cronômetros
+// descontando o tempo simultaneamente.
+let TIMER_TAB_ID;
+
+try {
+  TIMER_TAB_ID = sessionStorage.getItem("jogoVelhaTabId");
+
+  if (!TIMER_TAB_ID) {
+    TIMER_TAB_ID =
+      "tab_" + Math.random().toString(36).substring(2, 12);
+
+    sessionStorage.setItem("jogoVelhaTabId", TIMER_TAB_ID);
+  }
+} catch {
+  TIMER_TAB_ID =
+    "tab_" + Math.random().toString(36).substring(2, 12);
+}
+
 /* ==========================================
-   INICIALIZAÇÃO
+   FUNÇÕES GERAIS
    ========================================== */
 
 function showScreen(id) {
@@ -34,24 +55,33 @@ function showScreen(id) {
 }
 
 function showError(id, message) {
-  if ($(id)) $(id).textContent = message;
+  if ($(id)) {
+    $(id).textContent = message;
+  }
 }
 
 function toast(message) {
   const element = $("toast");
+
   if (!element) return;
 
   element.textContent = message;
   element.classList.add("show");
 
-  setTimeout(() => element.classList.remove("show"), 2500);
+  setTimeout(() => {
+    element.classList.remove("show");
+  }, 2500);
 }
 
 function setConnection(connected) {
   const element = $("connection");
+
   if (!element) return;
 
-  element.textContent = connected ? "Conectado" : "Desconectado";
+  element.textContent = connected
+    ? "Conectado"
+    : "Desconectado";
+
   element.classList.toggle("good", connected);
 }
 
@@ -77,11 +107,35 @@ function escapeHTML(value) {
 }
 
 function formatTime(seconds) {
-  const minutes = Math.floor(seconds / 60);
-  const remaining = seconds % 60;
+  const safeSeconds = Math.max(0, Number(seconds) || 0);
 
-  return `${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}`;
+  const minutes = Math.floor(safeSeconds / 60);
+  const remaining = safeSeconds % 60;
+
+  return (
+    String(minutes).padStart(2, "0") +
+    ":" +
+    String(remaining).padStart(2, "0")
+  );
 }
+
+function stopTeacherTimer() {
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+}
+
+function clearNextRoundTimeout() {
+  if (nextRoundTimeout) {
+    clearTimeout(nextRoundTimeout);
+    nextRoundTimeout = null;
+  }
+}
+
+/* ==========================================
+   INICIALIZAÇÃO DO FIREBASE
+   ========================================== */
 
 async function initialize() {
   try {
@@ -89,8 +143,13 @@ async function initialize() {
       throw new Error("Bibliotecas do Firebase não foram carregadas.");
     }
 
-    if (typeof firebaseReady === "undefined" || !firebaseReady) {
-      throw new Error("Preencha as configurações do firebase-config.js.");
+    if (
+      typeof firebaseReady === "undefined" ||
+      !firebaseReady
+    ) {
+      throw new Error(
+        "Verifique as configurações do firebase-config.js."
+      );
     }
 
     auth = firebase.auth();
@@ -107,9 +166,11 @@ async function initialize() {
     });
 
   } catch (error) {
-    console.error(error);
+    console.error("Erro na inicialização:", error);
+
     setConnection(false);
-    toast("Erro ao conectar ao Firebase.");
+
+    toast("Erro ao conectar ao Firebase. Confira a configuração.");
   }
 }
 
@@ -138,31 +199,34 @@ document.querySelectorAll(".back").forEach(button => {
 $("createRoom")?.addEventListener("click", createRoom);
 
 async function createRoom() {
-  if (!currentUser) {
+  if (!currentUser || !db) {
     toast("Aguarde a conexão com o Firebase.");
     return;
   }
 
   const duration = Number($("duration").value);
 
-  if (!Number.isInteger(duration) || duration < 1 || duration > 180) {
-    showError("teacherError", "Informe um tempo entre 1 e 180 minutos.");
+  if (
+    !Number.isInteger(duration) ||
+    duration < 1 ||
+    duration > 60
+  ) {
+    showError(
+      "teacherError",
+      "Informe um tempo entre 1 e 60 minutos."
+    );
     return;
   }
 
   showError("teacherError", "");
 
+  const button = $("createRoom");
+  button.disabled = true;
+
   try {
-    let code = randomCode();
-    let roomRef = db.ref("rooms/" + code);
-
-    let snapshot = await roomRef.get();
-
-    while (snapshot.exists()) {
-      code = randomCode();
-      roomRef = db.ref("rooms/" + code);
-      snapshot = await roomRef.get();
-    }
+    let created = false;
+    let code = "";
+    let roomRef = null;
 
     const roomData = {
       owner: currentUser.uid,
@@ -175,10 +239,33 @@ async function createRoom() {
       matches: {}
     };
 
-    await roomRef.set(roomData);
+    // Tenta gerar um código que ainda não esteja sendo utilizado.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      code = randomCode();
+      roomRef = db.ref("rooms/" + code);
+
+      const result = await roomRef.transaction(room => {
+        if (room !== null) {
+          return;
+        }
+
+        return roomData;
+      });
+
+      if (result.committed) {
+        created = true;
+        break;
+      }
+    }
+
+    if (!created) {
+      throw new Error("Não foi possível gerar um código disponível.");
+    }
 
     currentRoomCode = code;
     currentRoomRef = roomRef;
+
+    lastProcessedRound = null;
 
     listenRoom();
 
@@ -187,8 +274,15 @@ async function createRoom() {
     toast("Sala criada com sucesso!");
 
   } catch (error) {
-    console.error(error);
-    showError("teacherError", "Não foi possível criar a sala.");
+    console.error("Erro ao criar sala:", error);
+
+    showError(
+      "teacherError",
+      "Não foi possível criar a sala. Tente novamente."
+    );
+
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -199,7 +293,7 @@ async function createRoom() {
 $("joinRoom")?.addEventListener("click", joinRoom);
 
 async function joinRoom() {
-  if (!currentUser) {
+  if (!currentUser || !db) {
     toast("Aguarde a conexão com o Firebase.");
     return;
   }
@@ -208,53 +302,81 @@ async function joinRoom() {
   const name = $("studentName").value.trim();
 
   if (code.length !== 5) {
-    showError("studentError", "Digite o código de 5 caracteres.");
+    showError(
+      "studentError",
+      "Digite o código de 5 caracteres."
+    );
     return;
   }
 
   if (name.length < 2 || name.length > 20) {
-    showError("studentError", "Digite um apelido de 2 a 20 caracteres.");
+    showError(
+      "studentError",
+      "Digite um nome de 2 a 20 caracteres."
+    );
     return;
   }
 
   showError("studentError", "");
 
+  const button = $("joinRoom");
+  button.disabled = true;
+
   try {
     const roomRef = db.ref("rooms/" + code);
-    const snapshot = await roomRef.get();
 
-    if (!snapshot.exists()) {
-      showError("studentError", "Sala não encontrada.");
-      return;
-    }
+    let joinMessage = "";
 
-    const room = snapshot.val();
+    // A transação evita inscrições simultâneas com o mesmo nome.
+    const result = await roomRef.transaction(room => {
+      joinMessage = "";
 
-    if (room.status !== "waiting") {
-      showError("studentError", "Essa sala já começou ou foi encerrada.");
-      return;
-    }
+      if (!room) {
+        joinMessage = "Sala não encontrada.";
+        return;
+      }
 
-    const players = room.players || {};
+      if (room.status !== "waiting") {
+        joinMessage = "Essa sala já começou ou foi encerrada.";
+        return;
+      }
 
-    const duplicateName = Object.entries(players).some(([uid, player]) =>
-      uid !== currentUser.uid &&
-      player.name.toLowerCase() === name.toLowerCase()
-    );
+      room.players = room.players || {};
 
-    if (duplicateName) {
-      showError("studentError", "Esse apelido já está sendo utilizado.");
-      return;
-    }
+      // Se o mesmo usuário entrar novamente, mantém sua pontuação.
+      if (room.players[currentUser.uid]) {
+        room.players[currentUser.uid].name = name;
+        return room;
+      }
 
-    await roomRef.child("players/" + currentUser.uid).set({
-      name: name,
-      score: 0,
-      wins: 0,
-      draws: 0,
-      losses: 0,
-      joinedAt: Date.now()
+      const duplicateName = Object.values(room.players).some(player =>
+        String(player.name || "").toLowerCase() === name.toLowerCase()
+      );
+
+      if (duplicateName) {
+        joinMessage = "Esse nome já está sendo utilizado.";
+        return;
+      }
+
+      room.players[currentUser.uid] = {
+        name: name,
+        score: 0,
+        wins: 0,
+        draws: 0,
+        losses: 0,
+        joinedAt: Date.now()
+      };
+
+      return room;
     });
+
+    if (!result.committed) {
+      showError(
+        "studentError",
+        joinMessage || "Não foi possível entrar na sala."
+      );
+      return;
+    }
 
     currentRoomCode = code;
     currentRoomRef = roomRef;
@@ -266,8 +388,15 @@ async function joinRoom() {
     toast("Você entrou na sala!");
 
   } catch (error) {
-    console.error(error);
-    showError("studentError", "Erro ao entrar na sala.");
+    console.error("Erro ao entrar na sala:", error);
+
+    showError(
+      "studentError",
+      "Erro ao entrar na sala. Tente novamente."
+    );
+
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -282,8 +411,13 @@ function listenRoom() {
 
   roomListener = snapshot => {
     if (!snapshot.exists()) {
+      stopTeacherTimer();
+      clearNextRoundTimeout();
+
       toast("A sala não está mais disponível.");
+
       showScreen("home");
+
       return;
     }
 
@@ -311,7 +445,10 @@ function renderTeacher() {
   $("teacherCode").textContent = currentRoomCode;
   $("playerCount").textContent = playerList.length;
   $("roundCount").textContent = room.round || 0;
-  $("teacherTimer").textContent = formatTime(room.remainingSeconds || 0);
+
+  $("teacherTimer").textContent = formatTime(
+    room.remainingSeconds || 0
+  );
 
   $("waitingText").textContent =
     room.status === "waiting"
@@ -321,12 +458,21 @@ function renderTeacher() {
         : "Atividade encerrada.";
 
   $("roomStatus").textContent =
-    room.status === "waiting" ? "Aguardando" :
-    room.status === "playing" ? "Em andamento" :
-    "Encerrada";
+    room.status === "waiting"
+      ? "Aguardando"
+      : room.status === "playing"
+        ? "Em andamento"
+        : "Encerrada";
 
-  $("waitingActions").classList.toggle("hidden", room.status !== "waiting");
-  $("playingActions").classList.toggle("hidden", room.status !== "playing");
+  $("waitingActions").classList.toggle(
+    "hidden",
+    room.status !== "waiting"
+  );
+
+  $("playingActions").classList.toggle(
+    "hidden",
+    room.status !== "playing"
+  );
 
   $("waitingPlayers").innerHTML = playerList.length
     ? playerList.map(([, player]) =>
@@ -342,58 +488,95 @@ function renderTeacher() {
     checkRoundFinished();
   } else {
     stopTeacherTimer();
-  }
-
-  if (room.status === "ended") {
-    stopTeacherTimer();
+    clearNextRoundTimeout();
   }
 }
 
+/* ==========================================
+   CLASSIFICAÇÃO DO PROFESSOR
+   ========================================== */
+
+function sortPlayers(players) {
+  return Object.values(players).sort((a, b) => {
+    const scoreDifference = (b.score || 0) - (a.score || 0);
+
+    if (scoreDifference !== 0) {
+      return scoreDifference;
+    }
+
+    const winDifference = (b.wins || 0) - (a.wins || 0);
+
+    if (winDifference !== 0) {
+      return winDifference;
+    }
+
+    return String(a.name || "").localeCompare(
+      String(b.name || "")
+    );
+  });
+}
+
 function renderLeaderboard(players) {
-  const ranking = Object.values(players).sort((a, b) =>
-    (b.score || 0) - (a.score || 0)
-  );
+  const ranking = sortPlayers(players);
 
   $("leaderboard").innerHTML = ranking.map((player, index) => `
     <div class="leader">
       <span>${index + 1}º</span>
+
       <div>
         <b>${escapeHTML(player.name)}</b>
+
         <small>
           ${player.wins || 0} vitórias ·
           ${player.draws || 0} empates ·
           ${player.losses || 0} derrotas
         </small>
       </div>
+
       <strong>${player.score || 0} pts</strong>
     </div>
   `).join("") || "<p>A classificação aparecerá aqui.</p>";
 }
 
-function renderTeacherMatches(matches) {
-  const entries = Object.values(matches);
+/* ==========================================
+   CONFRONTOS DO PROFESSOR
+   ========================================== */
 
-  $("teacherMatches").innerHTML = entries.map(match => {
-    const x = currentRoom.players?.[match.x]?.name || "Jogador X";
+function renderTeacherMatches(matches) {
+  const entries = Object.entries(matches);
+
+  $("teacherMatches").innerHTML = entries.map(([, match]) => {
+    const players = currentRoom.players || {};
+
+    const x = players[match.x]?.name || "Jogador X";
+
     const o = match.o
-      ? currentRoom.players?.[match.o]?.name || "Jogador O"
+      ? players[match.o]?.name || "Jogador O"
       : "Folga";
 
-    const status = match.status === "active"
-      ? "Em andamento"
-      : match.status === "draw"
-        ? "Empate"
-        : match.status === "win"
-          ? "Finalizada"
-          : "Aguardando";
+    let status = "Aguardando";
+
+    if (match.status === "active") {
+      status = "Em andamento";
+    } else if (match.status === "draw") {
+      status = "Empate";
+    } else if (match.status === "win") {
+      const winnerName = players[match.winner]?.name || "Vencedor";
+      status = "Vitória de " + winnerName;
+    } else if (match.status === "bye") {
+      status = "Folga - 1 ponto";
+    }
 
     return `
       <div class="match">
         <div>
           <b>${escapeHTML(x)} × ${escapeHTML(o)}</b>
-          <small>${status}</small>
+          <small>${escapeHTML(status)}</small>
         </div>
-        <span class="pill">${match.status === "active" ? "●" : "✓"}</span>
+
+        <span class="pill">
+          ${match.status === "active" ? "●" : "✓"}
+        </span>
       </div>
     `;
   }).join("") || "<p>Os confrontos aparecerão aqui.</p>";
@@ -404,9 +587,13 @@ function renderTeacherMatches(matches) {
    ========================================== */
 
 $("copyCode")?.addEventListener("click", async () => {
+  if (!currentRoomCode) return;
+
   try {
     await navigator.clipboard.writeText(currentRoomCode);
+
     toast("Código copiado!");
+
   } catch {
     toast("Código da sala: " + currentRoomCode);
   }
@@ -421,6 +608,7 @@ function shuffle(array) {
 
   for (let i = result.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
+
     [result[i], result[j]] = [result[j], result[i]];
   }
 
@@ -448,7 +636,9 @@ function createMatches(players) {
       winner: null
     };
 
-    if (!o) {
+    // Quando houver número ímpar de alunos,
+    // o último recebe 1 ponto pela folga.
+    if (!o && players[x]) {
       players[x].score = (players[x].score || 0) + DRAW_POINTS;
       players[x].draws = (players[x].draws || 0) + 1;
     }
@@ -466,31 +656,50 @@ function createMatches(players) {
 $("startGame")?.addEventListener("click", startGame);
 
 async function startGame() {
-  if (!currentRoomRef || !currentRoom) return;
-
-  const result = await currentRoomRef.transaction(room => {
-    if (!room || room.owner !== currentUser.uid) return;
-    if (room.status !== "waiting") return;
-
-    const players = room.players || {};
-
-    if (Object.keys(players).length < 2) return;
-
-    room.round = 1;
-    room.status = "playing";
-    room.remainingSeconds = room.duration * 60;
-    room.matches = createMatches(players);
-
-    return room;
-  });
-
-  if (!result.committed) {
-    toast("É necessário ter pelo menos dois alunos.");
+  if (!currentRoomRef || !currentRoom || !currentUser) {
     return;
   }
 
-  lastProcessedRound = null;
-  toast("Primeira rodada iniciada!");
+  const button = $("startGame");
+  button.disabled = true;
+
+  try {
+    const result = await currentRoomRef.transaction(room => {
+      if (!room || room.owner !== currentUser.uid) return;
+      if (room.status !== "waiting") return;
+
+      room.players = room.players || {};
+
+      const players = room.players;
+
+      if (Object.keys(players).length < 2) return;
+
+      room.round = 1;
+      room.status = "playing";
+      room.remainingSeconds = room.duration * 60;
+      room.matches = createMatches(players);
+      room.timerLease = null;
+
+      return room;
+    });
+
+    if (!result.committed) {
+      toast("É necessário ter pelo menos dois alunos.");
+      return;
+    }
+
+    lastProcessedRound = null;
+
+    toast("Primeira rodada iniciada!");
+
+  } catch (error) {
+    console.error("Erro ao iniciar jogo:", error);
+
+    toast("Não foi possível iniciar a atividade.");
+
+  } finally {
+    button.disabled = false;
+  }
 }
 
 /* ==========================================
@@ -501,12 +710,31 @@ function startTeacherTimer() {
   if (timerInterval) return;
 
   timerInterval = setInterval(async () => {
-    if (!currentRoomRef) return;
+    if (!currentRoomRef || !currentUser) return;
 
     try {
       await currentRoomRef.transaction(room => {
         if (!room || room.owner !== currentUser.uid) return;
         if (room.status !== "playing") return;
+
+        const now = Date.now();
+        const lease = room.timerLease;
+
+        // Se outra aba estiver controlando o cronômetro,
+        // esta aba não desconta o tempo.
+        if (
+          lease &&
+          lease.tabId !== TIMER_TAB_ID &&
+          lease.expiresAt > now
+        ) {
+          return;
+        }
+
+        // Reserva o controle do cronômetro por alguns segundos.
+        room.timerLease = {
+          tabId: TIMER_TAB_ID,
+          expiresAt: now + 4000
+        };
 
         room.remainingSeconds = Math.max(
           0,
@@ -515,21 +743,17 @@ function startTeacherTimer() {
 
         if (room.remainingSeconds === 0) {
           finishActiveMatches(room);
+          room.timerLease = null;
         }
 
         return room;
       });
+
     } catch (error) {
       console.error("Erro no cronômetro:", error);
     }
-  }, 1000);
-}
 
-function stopTeacherTimer() {
-  if (timerInterval) {
-    clearInterval(timerInterval);
-    timerInterval = null;
-  }
+  }, 1000);
 }
 
 /* ==========================================
@@ -543,8 +767,8 @@ function finishActiveMatches(room) {
     match.status = "draw";
     match.winner = null;
 
-    const playerX = room.players[match.x];
-    const playerO = room.players[match.o];
+    const playerX = room.players?.[match.x];
+    const playerO = room.players?.[match.o];
 
     if (playerX) {
       playerX.score = (playerX.score || 0) + DRAW_POINTS;
@@ -563,25 +787,44 @@ function finishActiveMatches(room) {
    ========================================== */
 
 $("addTime")?.addEventListener("click", async () => {
+  if (!currentRoomRef || !currentUser) return;
+
   const minutes = Number($("extraMinutes").value);
 
-  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) {
-    toast("Digite de 1 a 60 minutos.");
+  if (
+    !Number.isInteger(minutes) ||
+    minutes < 1 ||
+    minutes > 60
+  ) {
+    toast("Digite um valor entre 1 e 60 minutos.");
     return;
   }
 
-  await currentRoomRef.transaction(room => {
-    if (!room || room.owner !== currentUser.uid) return;
-    if (room.status !== "playing") return;
+  try {
+    const result = await currentRoomRef.transaction(room => {
+      if (!room || room.owner !== currentUser.uid) return;
+      if (room.status !== "playing") return;
 
-    room.remainingSeconds =
-      (room.remainingSeconds || 0) + minutes * 60;
+      room.remainingSeconds =
+        (room.remainingSeconds || 0) + minutes * 60;
 
-    return room;
-  });
+      return room;
+    });
 
-  $("extraMinutes").value = "";
-  toast("Tempo adicionado!");
+    if (!result.committed) {
+      toast("Não foi possível adicionar tempo.");
+      return;
+    }
+
+    $("extraMinutes").value = 2;
+
+    toast("Tempo adicionado!");
+
+  } catch (error) {
+    console.error("Erro ao adicionar tempo:", error);
+
+    toast("Erro ao adicionar tempo.");
+  }
 });
 
 /* ==========================================
@@ -589,7 +832,9 @@ $("addTime")?.addEventListener("click", async () => {
    ========================================== */
 
 function checkRoundFinished() {
-  if (!currentRoom || currentRoom.status !== "playing") return;
+  if (!currentRoom || currentRoom.status !== "playing") {
+    return;
+  }
 
   const matches = Object.values(currentRoom.matches || {});
 
@@ -605,17 +850,22 @@ function checkRoundFinished() {
 
   if (lastProcessedRound === round) return;
 
-  lastProcessedRound = round;
-
-  if (nextRoundTimeout) clearTimeout(nextRoundTimeout);
+  if (nextRoundTimeout) return;
 
   nextRoundTimeout = setTimeout(() => {
-    nextRound();
+    nextRoundTimeout = null;
+    nextRound(round);
   }, 4000);
 }
 
-async function nextRound() {
-  if (changingRound || !currentRoomRef) return;
+/* ==========================================
+   PROFESSOR: CRIAR PRÓXIMA RODADA
+   ========================================== */
+
+async function nextRound(expectedRound) {
+  if (changingRound || !currentRoomRef || !currentUser) {
+    return;
+  }
 
   changingRound = true;
 
@@ -624,27 +874,50 @@ async function nextRound() {
       if (!room || room.owner !== currentUser.uid) return;
       if (room.status !== "playing") return;
 
+      // Impede criar uma rodada duplicada.
+      if (room.round !== expectedRound) return;
+
       const matches = Object.values(room.matches || {});
 
-      const finished = matches.length > 0 && matches.every(match =>
-        ["win", "draw", "bye"].includes(match.status)
-      );
+      const finished =
+        matches.length > 0 &&
+        matches.every(match =>
+          ["win", "draw", "bye"].includes(match.status)
+        );
 
       if (!finished) return;
 
       room.round = (room.round || 0) + 1;
       room.remainingSeconds = room.duration * 60;
       room.matches = createMatches(room.players || {});
+      room.timerLease = null;
 
       return room;
     });
 
     if (result.committed) {
+      lastProcessedRound = null;
+
       toast("Nova rodada sorteada!");
+
+    } else {
+      // Se houve falha, permite tentar novamente.
+      lastProcessedRound = null;
+
+      setTimeout(() => {
+        checkRoundFinished();
+      }, 2000);
     }
 
   } catch (error) {
-    console.error(error);
+    console.error("Erro ao criar próxima rodada:", error);
+
+    lastProcessedRound = null;
+
+    setTimeout(() => {
+      checkRoundFinished();
+    }, 2000);
+
   } finally {
     changingRound = false;
   }
@@ -655,24 +928,39 @@ async function nextRound() {
    ========================================== */
 
 $("endGame")?.addEventListener("click", async () => {
-  const confirmed = confirm("Deseja realmente encerrar a atividade?");
+  if (!currentRoomRef || !currentUser) return;
+
+  const confirmed = confirm(
+    "Deseja realmente encerrar a atividade?"
+  );
 
   if (!confirmed) return;
 
   stopTeacherTimer();
+  clearNextRoundTimeout();
 
-  if (nextRoundTimeout) clearTimeout(nextRoundTimeout);
+  try {
+    const result = await currentRoomRef.transaction(room => {
+      if (!room || room.owner !== currentUser.uid) return;
 
-  await currentRoomRef.transaction(room => {
-    if (!room || room.owner !== currentUser.uid) return;
+      room.status = "ended";
+      room.remainingSeconds = 0;
+      room.timerLease = null;
 
-    room.status = "ended";
-    room.remainingSeconds = 0;
+      return room;
+    });
 
-    return room;
-  });
+    if (result.committed) {
+      toast("Atividade encerrada!");
+    } else {
+      toast("Não foi possível encerrar a atividade.");
+    }
 
-  toast("Atividade encerrada.");
+  } catch (error) {
+    console.error("Erro ao encerrar atividade:", error);
+
+    toast("Erro ao encerrar a atividade.");
+  }
 });
 
 /* ==========================================
@@ -690,46 +978,86 @@ function renderStudent() {
 
   $("myName").textContent = player.name;
   $("studentRoomCode").textContent = currentRoomCode;
-  $("studentTimer").textContent = formatTime(room.remainingSeconds || 0);
-  $("myScore").textContent = (player.score || 0) + " pontos";
+
+  $("studentTimer").textContent = formatTime(
+    room.remainingSeconds || 0
+  );
+
+  $("myScore").textContent =
+    (player.score || 0) + " pontos";
 
   renderStudentRanking(room.players || {});
 
   if (room.status === "waiting") {
     $("gameTitle").textContent = "Aguardando o professor";
-    $("gameSubtitle").textContent = "Você já está na sala!";
+
+    $("gameSubtitle").textContent =
+      "Você já está na sala! Aguarde o início.";
+
     $("myGame").classList.add("hidden");
     $("byeMessage").classList.remove("hidden");
-    $("byeMessage").textContent = "Aguarde o início da atividade.";
+
+    $("byeMessage").textContent =
+      "Aguarde o professor iniciar a atividade.";
+
     $("endedMessage").classList.add("hidden");
+
+    $("turnPill").textContent = "Aguardando";
+
     return;
   }
 
   if (room.status === "ended") {
     $("gameTitle").textContent = "Atividade encerrada!";
-    $("gameSubtitle").textContent = "Confira sua pontuação.";
+
+    $("gameSubtitle").textContent =
+      "Confira sua pontuação e classificação.";
+
     $("myGame").classList.add("hidden");
     $("byeMessage").classList.add("hidden");
     $("endedMessage").classList.remove("hidden");
+
+    $("turnPill").textContent = "Encerrada";
+
     return;
   }
 
   $("endedMessage").classList.add("hidden");
 
-  const matchEntry = Object.entries(room.matches || {}).find(([, match]) =>
-    match.x === currentUser.uid || match.o === currentUser.uid
+  const matchEntry = Object.entries(room.matches || {}).find(
+    ([, match]) =>
+      match.x === currentUser.uid ||
+      match.o === currentUser.uid
   );
 
-  if (!matchEntry) return;
+  if (!matchEntry) {
+    $("gameTitle").textContent = "Aguardando confronto";
+
+    $("gameSubtitle").textContent =
+      "Seu próximo confronto será exibido em instantes.";
+
+    $("myGame").classList.add("hidden");
+    $("byeMessage").classList.add("hidden");
+
+    return;
+  }
 
   const [matchId, match] = matchEntry;
 
   if (match.status === "bye") {
     $("gameTitle").textContent = "Você ganhou uma folga!";
-    $("gameSubtitle").textContent = "Aguarde a próxima rodada.";
+
+    $("gameSubtitle").textContent =
+      "Aguarde a próxima rodada.";
+
     $("myGame").classList.add("hidden");
     $("byeMessage").classList.remove("hidden");
-    $("byeMessage").textContent = "Nesta rodada você não tem adversário e recebeu 1 ponto.";
+
+    $("byeMessage").textContent =
+      "Nesta rodada você não tem adversário e recebeu 1 ponto.";
+
+    $("turnPill").textContent = "Folga";
+
     return;
   }
 
@@ -737,34 +1065,53 @@ function renderStudent() {
   $("byeMessage").classList.add("hidden");
 
   const isX = match.x === currentUser.uid;
+
   const opponentId = isX ? match.o : match.x;
   const opponent = room.players?.[opponentId];
 
   $("gameTitle").textContent = "Rodada " + room.round;
-  $("gameSubtitle").textContent = "Jogue com atenção e boa sorte!";
 
-  $("opponentX").textContent = isX ? player.name : opponent?.name || "Adversário";
-  $("opponentO").textContent = isX ? opponent?.name || "Adversário" : player.name;
+  $("gameSubtitle").textContent =
+    "Jogue com atenção e boa sorte!";
 
-  const isMyTurn = match.turn === (isX ? "X" : "O");
+  $("opponentX").textContent = isX
+    ? player.name
+    : opponent?.name || "Adversário";
+
+  $("opponentO").textContent = isX
+    ? opponent?.name || "Adversário"
+    : player.name;
+
+  const mySymbol = isX ? "X" : "O";
+  const isMyTurn = match.turn === mySymbol;
 
   $("turnPill").textContent =
-    match.status !== "active" ? "Partida finalizada" :
-    isMyTurn ? "Sua vez" : "Vez do adversário";
+    match.status !== "active"
+      ? "Partida finalizada"
+      : isMyTurn
+        ? "Sua vez"
+        : "Vez do adversário";
+
+  const board = match.board || ["", "", "", "", "", "", "", "", ""];
 
   document.querySelectorAll("[data-cell]").forEach(button => {
     const index = Number(button.dataset.cell);
-    const value = match.board[index] || "";
+    const value = board[index] || "";
 
     button.textContent = value;
+
     button.classList.toggle("is-o", value === "O");
+
+    button.classList.toggle("is-x", value === "X");
 
     button.disabled =
       match.status !== "active" ||
       !isMyTurn ||
       value !== "";
 
-    button.onclick = () => playMove(matchId, index);
+    button.onclick = () => {
+      playMove(matchId, index);
+    };
   });
 
   const feedback = $("gameFeedback");
@@ -773,49 +1120,61 @@ function renderStudent() {
     feedback.textContent = isMyTurn
       ? "Escolha uma casa no tabuleiro."
       : "Aguardando a jogada do adversário...";
+
   } else if (match.status === "draw") {
-    feedback.textContent = "Empate! Cada jogador ganhou 1 ponto.";
+    feedback.textContent =
+      "Empate! Cada jogador ganhou 1 ponto.";
+
   } else if (match.status === "win") {
-    feedback.textContent = match.winner === currentUser.uid
-      ? "Você venceu! Ganhou 3 pontos!"
-      : "Seu adversário venceu esta partida.";
+    feedback.textContent =
+      match.winner === currentUser.uid
+        ? "Você venceu! Ganhou 3 pontos!"
+        : "Seu adversário venceu esta partida.";
   }
 }
 
+/* ==========================================
+   CLASSIFICAÇÃO DO ALUNO
+   ========================================== */
+
 function renderStudentRanking(players) {
-  const ranking = Object.values(players).sort((a, b) =>
-    (b.score || 0) - (a.score || 0)
-  );
+  const ranking = sortPlayers(players);
 
   $("studentRanking").innerHTML = ranking.map((player, index) => `
     <div class="leader">
       <span>${index + 1}º</span>
+
       <div>
         <b>${escapeHTML(player.name)}</b>
       </div>
+
       <strong>${player.score || 0} pts</strong>
     </div>
-  `).join("");
+  `).join("") || "<p>A classificação aparecerá aqui.</p>";
 }
 
 /* ==========================================
-   ALUNO: REALIZAR JOGADA
+   VERIFICAR VENCEDOR
    ========================================== */
 
 function checkWinner(board) {
   const lines = [
     [0, 1, 2],
     [3, 4, 5],
-    [6, 7, 8],
     [0, 3, 6],
     [1, 4, 7],
     [2, 5, 8],
     [0, 4, 8],
-    [2, 4, 6]
+    [2, 4, 6],
+    [3, 4, 5]
   ];
 
   for (const [a, b, c] of lines) {
-    if (board[a] && board[a] === board[b] && board[a] === board[c]) {
+    if (
+      board[a] &&
+      board[a] === board[b] &&
+      board[a] === board[c]
+    ) {
       return board[a];
     }
   }
@@ -823,8 +1182,20 @@ function checkWinner(board) {
   return null;
 }
 
+/* ==========================================
+   ALUNO: REALIZAR JOGADA
+   ========================================== */
+
 async function playMove(matchId, cellIndex) {
-  if (!currentRoomRef) return;
+  if (!currentRoomRef || !currentUser) return;
+
+  if (
+    !Number.isInteger(cellIndex) ||
+    cellIndex < 0 ||
+    cellIndex > 8
+  ) {
+    return;
+  }
 
   try {
     const result = await currentRoomRef.transaction(room => {
@@ -842,6 +1213,11 @@ async function playMove(matchId, cellIndex) {
       const mySymbol = isX ? "X" : "O";
 
       if (match.turn !== mySymbol) return;
+
+      match.board = match.board || [
+        "", "", "", "", "", "", "", "", ""
+      ];
+
       if (match.board[cellIndex] !== "") return;
 
       match.board[cellIndex] = mySymbol;
@@ -851,31 +1227,47 @@ async function playMove(matchId, cellIndex) {
       if (winner) {
         match.status = "win";
 
-        const winnerId = winner === "X" ? match.x : match.o;
-        const loserId = winner === "X" ? match.o : match.x;
+        const winnerId =
+          winner === "X" ? match.x : match.o;
+
+        const loserId =
+          winner === "X" ? match.o : match.x;
+
+        const winnerPlayer = room.players?.[winnerId];
+        const loserPlayer = room.players?.[loserId];
+
+        if (!winnerPlayer || !loserPlayer) return;
 
         match.winner = winnerId;
 
-        room.players[winnerId].score =
-          (room.players[winnerId].score || 0) + WIN_POINTS;
+        winnerPlayer.score =
+          (winnerPlayer.score || 0) + WIN_POINTS;
 
-        room.players[winnerId].wins =
-          (room.players[winnerId].wins || 0) + 1;
+        winnerPlayer.wins =
+          (winnerPlayer.wins || 0) + 1;
 
-        room.players[loserId].losses =
-          (room.players[loserId].losses || 0) + 1;
+        loserPlayer.losses =
+          (loserPlayer.losses || 0) + 1;
 
       } else if (match.board.every(cell => cell !== "")) {
         match.status = "draw";
 
-        const playerX = room.players[match.x];
-        const playerO = room.players[match.o];
+        const playerX = room.players?.[match.x];
+        const playerO = room.players?.[match.o];
 
-        playerX.score = (playerX.score || 0) + DRAW_POINTS;
-        playerO.score = (playerO.score || 0) + DRAW_POINTS;
+        if (!playerX || !playerO) return;
 
-        playerX.draws = (playerX.draws || 0) + 1;
-        playerO.draws = (playerO.draws || 0) + 1;
+        playerX.score =
+          (playerX.score || 0) + DRAW_POINTS;
+
+        playerO.score =
+          (playerO.score || 0) + DRAW_POINTS;
+
+        playerX.draws =
+          (playerX.draws || 0) + 1;
+
+        playerO.draws =
+          (playerO.draws || 0) + 1;
 
       } else {
         match.turn = mySymbol === "X" ? "O" : "X";
@@ -885,12 +1277,13 @@ async function playMove(matchId, cellIndex) {
     });
 
     if (!result.committed) {
-      toast("Não foi possível realizar essa jogada.");
+      toast("Jogada não realizada. Confira se é sua vez.");
     }
 
   } catch (error) {
-    console.error(error);
-    toast("Erro ao realizar jogada.");
+    console.error("Erro ao realizar jogada:", error);
+
+    toast("Erro ao realizar jogada. Tente novamente.");
   }
 }
 
@@ -899,3 +1292,4 @@ async function playMove(matchId, cellIndex) {
    ========================================== */
 
 initialize();
+
