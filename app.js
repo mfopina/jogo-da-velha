@@ -24,6 +24,15 @@ let changingRound = false;
 const WIN_POINTS = 3;
 const DRAW_POINTS = 1;
 
+// Controle de presença
+let presenceRef = null;
+let presenceListener = null;
+let studentConnectionListener = null;
+let presenceRoomPath = null;
+
+const disconnectTimers = {};
+const DISCONNECT_GRACE_MS = 20000;
+
 let TIMER_TAB_ID;
 
 try {
@@ -232,7 +241,8 @@ async function createRoom() {
         round: 0,
         createdAt: Date.now(),
         players: {},
-        matches: {}
+        matches: {},
+        presence: {}
       };
 
       const result = await roomRef.transaction(room => {
@@ -292,7 +302,7 @@ async function createRoom() {
 }
 
 /* ==========================================
-   ENTRAR NA SALA - CORRIGIDO
+   ENTRAR NA SALA
    ========================================== */
 
 $("joinRoom")?.addEventListener("click", joinRoom);
@@ -324,7 +334,6 @@ async function joinRoom() {
   try {
     const roomRef = db.ref("rooms/" + code);
 
-    // 1. Consulta a sala
     const roomSnapshot = await roomRef.once("value");
 
     if (!roomSnapshot.exists()) {
@@ -339,7 +348,6 @@ async function joinRoom() {
 
     console.log("Sala encontrada:", roomData);
 
-    // 2. Verifica se a sala está aguardando
     if (roomData.status !== "waiting") {
       showError(
         "studentError",
@@ -348,12 +356,12 @@ async function joinRoom() {
       return;
     }
 
-    // 3. Verifica nomes duplicados
     const players = roomData.players || {};
 
     const duplicateName = Object.entries(players).some(
       ([uid, player]) =>
         uid !== currentUser.uid &&
+        player.active !== false &&
         String(player.name || "").trim().toLowerCase() ===
         name.toLowerCase()
     );
@@ -366,7 +374,6 @@ async function joinRoom() {
       return;
     }
 
-    // 4. Recupera dados anteriores, se o aluno já estiver cadastrado
     const oldPlayer = players[currentUser.uid] || {};
 
     const playerData = {
@@ -375,17 +382,16 @@ async function joinRoom() {
       wins: oldPlayer.wins || 0,
       draws: oldPlayer.draws || 0,
       losses: oldPlayer.losses || 0,
-      joinedAt: oldPlayer.joinedAt || Date.now()
+      joinedAt: oldPlayer.joinedAt || Date.now(),
+      active: true
     };
 
-    // 5. Grava somente os dados deste aluno
     await roomRef
       .child("players/" + currentUser.uid)
       .set(playerData);
 
     console.log("Aluno cadastrado com sucesso:", playerData);
 
-    // 6. Confirma a gravação
     const verification = await roomRef
       .child("players/" + currentUser.uid)
       .once("value");
@@ -394,7 +400,6 @@ async function joinRoom() {
       throw new Error("O cadastro não foi encontrado após a gravação.");
     }
 
-    // 7. Confere se a sala ainda está aguardando
     const updatedRoomSnapshot = await roomRef.once("value");
     const updatedRoom = updatedRoomSnapshot.val();
 
@@ -414,15 +419,13 @@ async function joinRoom() {
     currentRoomRef = roomRef;
     currentRoom = updatedRoom;
 
-    console.log(
-      "Cadastro confirmado:",
-      verification.val()
-    );
+    console.log("Cadastro confirmado:", verification.val());
 
-    // 8. Inicia o acompanhamento da sala
+    // Registra a presença do aluno no Firebase
+    startStudentPresence(roomRef);
+
     listenRoom();
 
-    // 9. Abre a tela do aluno
     showScreen("studentRoom");
 
     toast("Você entrou na sala!");
@@ -441,6 +444,233 @@ async function joinRoom() {
 }
 
 /* ==========================================
+   PRESENÇA DOS ALUNOS
+   ========================================== */
+
+// ALUNO: registrar presença e configurar desconexão
+
+function startStudentPresence(roomRef) {
+  if (!currentUser || !db) return;
+
+  const connectedRef = db.ref(".info/connected");
+
+  const playerPresenceRef = roomRef.child(
+    "presence/" + currentUser.uid
+  );
+
+  if (studentConnectionListener) {
+    connectedRef.off("value", studentConnectionListener);
+  }
+
+  studentConnectionListener = snapshot => {
+    if (snapshot.val() !== true) return;
+
+    playerPresenceRef.onDisconnect()
+      .set({
+        online: false,
+        disconnectedAt: firebase.database.ServerValue.TIMESTAMP
+      })
+      .then(() => {
+        return playerPresenceRef.set({
+          online: true,
+          connectedAt: firebase.database.ServerValue.TIMESTAMP
+        });
+      })
+      .then(() => {
+        console.log("Presença registrada:", currentUser.uid);
+      })
+      .catch(error => {
+        console.error("Erro ao registrar presença:", error);
+      });
+  };
+
+  connectedRef.on("value", studentConnectionListener);
+}
+
+
+// PROFESSOR: acompanhar presença dos alunos
+
+function startPresenceMonitoring() {
+  if (!currentRoomRef || !currentUser || !currentRoom) return;
+
+  const path = currentRoomRef.toString();
+
+  if (presenceListener && presenceRoomPath === path) return;
+
+  // Remove acompanhamento anterior, se existir
+  stopPresenceMonitoring();
+
+  presenceRoomPath = path;
+  presenceRef = currentRoomRef.child("presence");
+
+  presenceListener = snapshot => {
+    const presence = snapshot.val() || {};
+    const players = currentRoom?.players || {};
+
+    Object.entries(players).forEach(([uid, player]) => {
+      if (player.active === false) return;
+
+      const state = presence[uid];
+
+      // Sem registro de presença, não eliminar o aluno
+      if (!state) return;
+
+      if (state.online === false) {
+        if (disconnectTimers[uid]) return;
+
+        const disconnectedAt = state.disconnectedAt;
+
+        console.log(
+          "Aluno desconectado:",
+          player.name,
+          "- aguardando reconexão."
+        );
+
+        disconnectTimers[uid] = setTimeout(() => {
+          delete disconnectTimers[uid];
+
+          handlePlayerDisconnect(uid, disconnectedAt);
+
+        }, DISCONNECT_GRACE_MS);
+
+      } else {
+        // O aluno voltou antes de completar os 20 segundos
+        if (disconnectTimers[uid]) {
+          clearTimeout(disconnectTimers[uid]);
+          delete disconnectTimers[uid];
+
+          console.log("Aluno reconectado:", player.name);
+        }
+      }
+    });
+  };
+
+  presenceRef.on("value", presenceListener);
+}
+
+
+// Parar monitoramento de presença
+
+function stopPresenceMonitoring() {
+  if (presenceRef && presenceListener) {
+    presenceRef.off("value", presenceListener);
+  }
+
+  presenceRef = null;
+  presenceListener = null;
+  presenceRoomPath = null;
+
+  Object.keys(disconnectTimers).forEach(uid => {
+    clearTimeout(disconnectTimers[uid]);
+    delete disconnectTimers[uid];
+  });
+}
+
+
+// PROFESSOR: confirmar saída definitiva
+
+async function handlePlayerDisconnect(uid, disconnectedAt) {
+  if (!currentRoomRef || !currentUser) return;
+
+  try {
+    const result = await currentRoomRef.transaction(room => {
+
+      if (!room) return;
+      if (room.owner !== currentUser.uid) return;
+      if (room.status !== "playing") return;
+
+      const player = room.players?.[uid];
+
+      if (!player || player.active === false) return;
+
+      const presence = room.presence?.[uid];
+
+      // Confirma que o aluno continua desconectado
+      if (!presence || presence.online !== false) return;
+
+      // Impede utilizar uma desconexão antiga
+      if (
+        disconnectedAt != null &&
+        presence.disconnectedAt !== disconnectedAt
+      ) {
+        return;
+      }
+
+      // Marca o aluno como fora da atividade
+      player.active = false;
+      player.leftAt = Date.now();
+
+      // Procura a partida do aluno
+      Object.values(room.matches || {}).forEach(match => {
+
+        if (match.status !== "active") return;
+
+        if (match.x !== uid && match.o !== uid) return;
+
+        const opponentId =
+          match.x === uid ? match.o : match.x;
+
+        const opponent = room.players?.[opponentId];
+        const opponentPresence = room.presence?.[opponentId];
+
+        // Se os dois jogadores estiverem desconectados
+        if (
+          !opponent ||
+          opponent.active === false ||
+          opponentPresence?.online === false
+        ) {
+          match.status = "draw";
+          match.winner = null;
+          match.abandoned = true;
+
+          // Se o adversário também estiver desconectado,
+          // ele também sai dos próximos sorteios
+          if (
+            opponent &&
+            opponentPresence?.online === false
+          ) {
+            opponent.active = false;
+            opponent.leftAt = Date.now();
+          }
+
+          // Empate: um ponto para cada jogador
+          player.score = (player.score || 0) + DRAW_POINTS;
+          player.draws = (player.draws || 0) + 1;
+
+          if (opponent && opponent.active === false) {
+            opponent.score = (opponent.score || 0) + DRAW_POINTS;
+            opponent.draws = (opponent.draws || 0) + 1;
+          }
+
+          return;
+        }
+
+        // Adversário vence por W.O.
+        match.status = "win";
+        match.winner = opponentId;
+        match.forfeit = true;
+
+        opponent.score = (opponent.score || 0) + WIN_POINTS;
+        opponent.wins = (opponent.wins || 0) + 1;
+
+        player.losses = (player.losses || 0) + 1;
+      });
+
+      return room;
+    });
+
+    if (result.committed) {
+      console.log("Aluno removido dos próximos sorteios:", uid);
+
+      toast("Um aluno saiu da atividade. As partidas foram atualizadas.");
+    }
+
+  } catch (error) {
+    console.error("Erro ao processar desconexão:", error);
+  }
+}
+
+/* ==========================================
    OUVIR ALTERAÇÕES DA SALA
    ========================================== */
 
@@ -453,6 +683,7 @@ function listenRoom() {
     if (!snapshot.exists()) {
       stopTeacherTimer();
       clearNextRoundTimeout();
+      stopPresenceMonitoring();
 
       toast("A sala não está mais disponível.");
 
@@ -463,6 +694,7 @@ function listenRoom() {
     currentRoom = snapshot.val();
 
     if (currentUser.uid === currentRoom.owner) {
+      startPresenceMonitoring();
       renderTeacher();
     } else {
       renderStudent();
@@ -482,7 +714,10 @@ function listenRoom() {
 function renderTeacher() {
   const room = currentRoom;
   const players = room.players || {};
-  const playerList = Object.entries(players);
+
+  const playerList = Object.entries(players).filter(
+    ([, player]) => player.active !== false
+  );
 
   $("teacherCode").textContent = currentRoomCode;
   $("playerCount").textContent = playerList.length;
@@ -566,6 +801,7 @@ function renderLeaderboard(players) {
           ${player.wins || 0} vitórias ·
           ${player.draws || 0} empates ·
           ${player.losses || 0} derrotas
+          ${player.active === false ? " · Saiu" : ""}
         </small>
       </div>
       <strong>${player.score || 0} pts</strong>
@@ -594,10 +830,15 @@ function renderTeacherMatches(matches) {
     if (match.status === "active") {
       status = "Em andamento";
     } else if (match.status === "draw") {
-      status = "Empate";
+      status = match.abandoned
+        ? "Partida abandonada - empate"
+        : "Empate";
     } else if (match.status === "win") {
       const winnerName = players[match.winner]?.name || "Vencedor";
-      status = "Vitória de " + winnerName;
+
+      status = match.forfeit
+        ? "W.O. - Vitória de " + winnerName
+        : "Vitória de " + winnerName;
     } else if (match.status === "bye") {
       status = "Folga - 1 ponto";
     }
@@ -647,7 +888,12 @@ function shuffle(array) {
 }
 
 function createMatches(players) {
-  const shuffled = shuffle(Object.keys(players));
+  // Somente alunos ativos participam do sorteio
+  const activePlayers = Object.keys(players).filter(
+    uid => players[uid].active !== false
+  );
+
+  const shuffled = shuffle(activePlayers);
   const matches = {};
 
   let index = 0;
@@ -667,6 +913,7 @@ function createMatches(players) {
       winner: null
     };
 
+    // Jogador que ficou sem adversário recebe um ponto
     if (!o && players[x]) {
       players[x].score = (players[x].score || 0) + DRAW_POINTS;
       players[x].draws = (players[x].draws || 0) + 1;
@@ -697,7 +944,11 @@ async function startGame() {
 
       room.players = room.players || {};
 
-      if (Object.keys(room.players).length < 2) return;
+      const activePlayers = Object.values(room.players).filter(
+        player => player.active !== false
+      );
+
+      if (activePlayers.length < 2) return;
 
       room.round = 1;
       room.status = "playing";
@@ -890,6 +1141,18 @@ async function nextRound(expectedRound) {
 
       if (!finished) return;
 
+      const activePlayers = Object.values(room.players || {})
+        .filter(player => player.active !== false);
+
+      // Menos de dois participantes: encerra a atividade
+      if (activePlayers.length < 2) {
+        room.status = "ended";
+        room.remainingSeconds = 0;
+        room.timerLease = null;
+
+        return room;
+      }
+
       room.round = (room.round || 0) + 1;
       room.remainingSeconds = room.duration * 60;
       room.matches = createMatches(room.players || {});
@@ -900,7 +1163,13 @@ async function nextRound(expectedRound) {
 
     if (result.committed) {
       lastProcessedRound = null;
-      toast("Nova rodada sorteada!");
+
+      if (result.snapshot.val()?.status === "ended") {
+        toast("A atividade foi encerrada: não há participantes suficientes.");
+      } else {
+        toast("Nova rodada sorteada!");
+      }
+
     } else {
       lastProcessedRound = null;
 
@@ -985,6 +1254,21 @@ function renderStudent() {
   $("myScore").textContent = (player.score || 0) + " pontos";
 
   renderStudentRanking(room.players || {});
+
+  if (player.active === false) {
+    $("gameTitle").textContent = "Você saiu da atividade";
+
+    $("gameSubtitle").textContent =
+      "Você não participará dos próximos sorteios.";
+
+    $("myGame").classList.add("hidden");
+    $("byeMessage").classList.add("hidden");
+    $("endedMessage").classList.add("hidden");
+
+    $("turnPill").textContent = "Desconectado";
+
+    return;
+  }
 
   if (room.status === "waiting") {
     $("gameTitle").textContent = "Aguardando o professor";
@@ -1127,7 +1411,9 @@ function renderStudent() {
     feedback.textContent =
       match.winner === currentUser.uid
         ? "Você venceu! Ganhou 3 pontos!"
-        : "Seu adversário venceu esta partida.";
+        : match.forfeit
+          ? "Seu adversário saiu. Você venceu por W.O. e ganhou 3 pontos!"
+          : "Seu adversário venceu esta partida.";
   }
 }
 
@@ -1200,6 +1486,10 @@ async function playMove(matchId, cellIndex) {
       const match = room.matches?.[matchId];
 
       if (!match || match.status !== "active") return;
+
+      const player = room.players?.[currentUser.uid];
+
+      if (!player || player.active === false) return;
 
       const isX = match.x === currentUser.uid;
       const isO = match.o === currentUser.uid;
@@ -1283,4 +1573,5 @@ async function playMove(matchId, cellIndex) {
    ========================================== */
 
 initialize();
+
 
