@@ -323,8 +323,7 @@ async function joinRoom() {
 
     const roomData = roomSnapshot.val();
 
-    // Permite entrar nas salas waiting e playing.
-    // Somente salas encerradas bloqueiam novas entradas.
+    // Permite entrar antes ou depois do início.
     if (roomData.status === "ended") {
       showError("studentError", "Essa atividade já foi encerrada.");
       return;
@@ -357,7 +356,6 @@ async function joinRoom() {
       active: true
     };
 
-    // Grava somente o jogador, sem substituir a sala inteira.
     await roomRef
       .child("players/" + currentUser.uid)
       .set(playerData);
@@ -373,7 +371,6 @@ async function joinRoom() {
     const updatedRoomSnapshot = await roomRef.once("value");
     const updatedRoom = updatedRoomSnapshot.val();
 
-    // Se a atividade terminou durante a entrada, remove o cadastro.
     if (!updatedRoom || updatedRoom.status === "ended") {
       await roomRef
         .child("players/" + currentUser.uid)
@@ -386,8 +383,6 @@ async function joinRoom() {
     currentRoomCode = code;
     currentRoomRef = roomRef;
     currentRoom = updatedRoom;
-
-    console.log("Aluno cadastrado:", verification.val());
 
     startStudentPresence(roomRef);
 
@@ -702,23 +697,144 @@ function sortPlayers(players) {
 }
 
 function renderLeaderboard(players) {
-  const ranking = sortPlayers(players);
+  const ranking = Object.entries(players).sort(([, a], [, b]) => {
+    const scoreDifference = (b.score || 0) - (a.score || 0);
+    if (scoreDifference !== 0) return scoreDifference;
 
-  $("leaderboard").innerHTML = ranking.map((player, index) => `
-    <div class="leader">
-      <span>${index + 1}º</span>
-      <div>
-        <b>${escapeHTML(player.name)}</b>
-        <small>
-          ${player.wins || 0} vitórias ·
-          ${player.draws || 0} empates ·
-          ${player.losses || 0} derrotas
-          ${player.active === false ? " · Saiu" : ""}
-        </small>
+    const winDifference = (b.wins || 0) - (a.wins || 0);
+    if (winDifference !== 0) return winDifference;
+
+    return String(a.name || "").localeCompare(
+      String(b.name || "")
+    );
+  });
+
+  $("leaderboard").innerHTML = ranking.map(([uid, player], index) => {
+    const active = player.active !== false;
+
+    return `
+      <div class="leader">
+        <span>${index + 1}º</span>
+
+        <div>
+          <b>${escapeHTML(player.name)}</b>
+          <small>
+            ${player.wins || 0} vitórias ·
+            ${player.draws || 0} empates ·
+            ${player.losses || 0} derrotas
+            ${active ? "" : " · Removido"}
+          </small>
+        </div>
+
+        <strong>${player.score || 0} pts</strong>
+
+        ${
+          active && currentRoom?.status !== "ended"
+            ? `<button
+                 type="button"
+                 class="remove-player-btn"
+                 data-remove-player="${escapeHTML(uid)}">
+                 Excluir
+               </button>`
+            : ""
+        }
       </div>
-      <strong>${player.score || 0} pts</strong>
-    </div>
-  `).join("") || "<p>A classificação aparecerá aqui.</p>";
+    `;
+  }).join("") || "<p>A classificação aparecerá aqui.</p>";
+}
+
+/* ==========================================
+   PROFESSOR: EXCLUIR JOGADOR
+   ========================================== */
+
+// Evento delegado: funciona mesmo quando o ranking é atualizado.
+
+$("leaderboard")?.addEventListener("click", event => {
+  const button = event.target.closest("[data-remove-player]");
+
+  if (!button) return;
+
+  const uid = button.dataset.removePlayer;
+
+  removePlayer(uid);
+});
+
+async function removePlayer(uid) {
+  if (!currentRoomRef || !currentUser || !uid) return;
+
+  const player = currentRoom?.players?.[uid];
+
+  if (!player || player.active === false) return;
+
+  if (currentRoom.status === "ended") {
+    toast("A atividade já foi encerrada.");
+    return;
+  }
+
+  const confirmed = confirm(
+    `Deseja realmente excluir ${player.name} da atividade?`
+  );
+
+  if (!confirmed) return;
+
+  try {
+    const result = await currentRoomRef.transaction(room => {
+      if (!room) return;
+      if (room.owner !== currentUser.uid) return;
+      if (room.status === "ended") return;
+
+      const target = room.players?.[uid];
+
+      if (!target || target.active === false) return;
+
+      // Marca o jogador como removido.
+      // Mantém pontuação e histórico.
+      target.active = false;
+      target.removedAt = Date.now();
+
+      // Verifica se o jogador está em uma partida ativa.
+      Object.values(room.matches || {}).forEach(match => {
+        if (match.status !== "active") return;
+
+        if (match.x !== uid && match.o !== uid) return;
+
+        const opponentId =
+          match.x === uid ? match.o : match.x;
+
+        const opponent = room.players?.[opponentId];
+
+        if (!opponent || opponent.active === false) {
+          match.status = "draw";
+          match.winner = null;
+          match.abandoned = true;
+          return;
+        }
+
+        // O adversário ganha por W.O.
+        match.status = "win";
+        match.winner = opponentId;
+        match.forfeit = true;
+        match.removedByTeacher = true;
+
+        opponent.score = (opponent.score || 0) + WIN_POINTS;
+        opponent.wins = (opponent.wins || 0) + 1;
+
+        target.losses = (target.losses || 0) + 1;
+      });
+
+      return room;
+    });
+
+    if (result.committed) {
+      toast(`${player.name} foi removido da atividade.`);
+    } else {
+      toast("Não foi possível excluir esse jogador.");
+    }
+
+  } catch (error) {
+    console.error("Erro ao excluir jogador:", error);
+    toast("Erro ao excluir jogador: " + error.message);
+  }
 }
 
 /* ==========================================
@@ -800,8 +916,7 @@ function shuffle(array) {
 }
 
 function createMatches(players) {
-  // Inclui todos os alunos ativos, inclusive os que entraram
-  // durante a rodada anterior.
+  // Somente alunos ativos participam.
   const activePlayers = Object.keys(players).filter(
     uid => players[uid].active !== false
   );
@@ -1063,8 +1178,7 @@ async function nextRound(expectedRound) {
         return room;
       }
 
-      // Todos os alunos ativos entram no novo sorteio.
-      // Isso inclui quem entrou durante a rodada anterior.
+      // Inclui alunos que entraram durante a rodada anterior.
       room.round = (room.round || 0) + 1;
       room.remainingSeconds = room.duration * 60;
       room.matches = createMatches(room.players || {});
@@ -1177,7 +1291,7 @@ function renderStudent() {
     $("byeMessage").classList.add("hidden");
     $("endedMessage").classList.add("hidden");
 
-    $("turnPill").textContent = "Desconectado";
+    $("turnPill").textContent = "Removido";
     return;
   }
 
@@ -1220,8 +1334,6 @@ function renderStudent() {
       match.o === currentUser.uid
   );
 
-  // Aluno que entrou durante uma rodada fica aguardando.
-  // Ele participará do próximo sorteio.
   if (!matchEntry) {
     $("gameTitle").textContent = "Você entrou durante a rodada!";
 
@@ -1327,7 +1439,7 @@ function renderStudent() {
       match.winner === currentUser.uid
         ? "Você venceu! Ganhou 3 pontos!"
         : match.forfeit
-          ? "Seu adversário saiu. Você venceu por W.O. e ganhou 3 pontos!"
+          ? "Seu adversário saiu ou foi removido. Você venceu por W.O. e ganhou 3 pontos!"
           : "Seu adversário venceu esta partida.";
   }
 }
@@ -1488,5 +1600,6 @@ async function playMove(matchId, cellIndex) {
    ========================================== */
 
 initialize();
+
 
 
